@@ -20,6 +20,7 @@ use Symfony\Component\DomCrawler\Crawler;
     {--delay=100 : Delay between request batches in milliseconds}
     {--limit=0 : Max URLs to crawl (0 = unlimited)}
     {--timeout=10 : HTTP request timeout in seconds}
+    {--keep-query : Keep query strings in URLs (by default they are stripped to avoid canonical duplicates)}
 ')]
 #[Description('Crawl a website and generate an XML sitemap')]
 class GenerateSitemapCommand extends Command
@@ -48,6 +49,8 @@ class GenerateSitemapCommand extends Command
 
     private string $baseScheme;
 
+    private bool $keepQuery = false;
+
     public function handle(): int
     {
         $startUrl = rtrim($this->argument('url'), '/');
@@ -73,6 +76,7 @@ class GenerateSitemapCommand extends Command
         $delay = max(0, (int) $this->option('delay'));
         $limit = max(0, (int) $this->option('limit'));
         $timeout = max(1, (int) $this->option('timeout'));
+        $this->keepQuery = (bool) $this->option('keep-query');
 
         $disk = Storage::disk('sitemaps');
         $siteDirectory = $this->baseDomain;
@@ -133,7 +137,7 @@ class GenerateSitemapCommand extends Command
 
             $pool = new Pool($client, $requests(), [
                 'concurrency' => $concurrency,
-                'fulfilled' => function (ResponseInterface $response, int $index) use ($batchUrls, &$visited, $queue, &$urls, &$crawledCount, $startTime) {
+                'fulfilled' => function (ResponseInterface $response, int $index) use ($batchUrls, &$visited, $queue, &$urls, &$crawledCount, $startTime, $limit) {
                     $url = $batchUrls[$index];
                     $statusCode = $response->getStatusCode();
 
@@ -157,8 +161,7 @@ class GenerateSitemapCommand extends Command
                     }
 
                     $crawledCount++;
-                    $elapsed = $this->formatElapsed(microtime(true) - $startTime);
-                    $this->output->write("\r  Crawled: {$crawledCount} | Queue: {$queue->count()} | Found: ".count($urls)." | Elapsed: {$elapsed}    ");
+                    $this->printProgress($crawledCount, $queue->count(), count($urls), $startTime, $limit);
 
                     $contentType = $response->getHeaderLine('Content-Type');
 
@@ -384,11 +387,12 @@ class GenerateSitemapCommand extends Command
             $path = rtrim($path, '/');
         }
 
-        // Remove fragment
-        // Sort query parameters for consistency
+        // Fragments are always dropped. Query strings are dropped by default
+        // to collapse canonical duplicates (sort/filter variants), unless
+        // --keep-query is passed.
         $query = '';
 
-        if (! empty($parsed['query'])) {
+        if ($this->keepQuery && ! empty($parsed['query'])) {
             parse_str($parsed['query'], $params);
             ksort($params);
             $query = '?'.http_build_query($params);
@@ -441,6 +445,36 @@ class GenerateSitemapCommand extends Command
             $depth === 2 => '0.6',
             default => '0.5',
         };
+    }
+
+    private function printProgress(int $crawled, int $queueSize, int $found, float $startTime, int $limit): void
+    {
+        $elapsedSeconds = microtime(true) - $startTime;
+        $elapsed = $this->formatElapsed($elapsedSeconds);
+
+        // Calculate percentage and ETA
+        if ($limit > 0) {
+            // With a limit, we know the exact total
+            $percent = min(100, round(($crawled / $limit) * 100, 1));
+            $remaining = $crawled > 0
+                ? ($elapsedSeconds / $crawled) * ($limit - $crawled)
+                : 0;
+        } else {
+            // Without a limit, estimate based on crawled vs total discovered
+            $totalDiscovered = $crawled + $queueSize;
+            $percent = $totalDiscovered > 0
+                ? round(($crawled / $totalDiscovered) * 100, 1)
+                : 0;
+            $remaining = $crawled > 0
+                ? ($elapsedSeconds / $crawled) * $queueSize
+                : 0;
+        }
+
+        $eta = $remaining > 0 ? $this->formatElapsed($remaining) : '--';
+
+        $this->output->write(
+            "\r  Crawled: {$crawled} | Queue: {$queueSize} | Found: {$found} | {$percent}% | Elapsed: {$elapsed} | ETA: {$eta}       "
+        );
     }
 
     private function formatElapsed(float $seconds): string
